@@ -1,0 +1,689 @@
+# Google Chat Automation Guide
+### A Practical Seminar for Junior Engineers
+
+> **Audience:** Junior engineers with basic Python knowledge, all under the same Google Workspace account.
+> **Goal:** Learn to programmatically send messages to Google Chat spaces, groups, and individual users.
+
+---
+
+## Table of Contents
+
+1. [Overview & Architecture](#1-overview--architecture)
+2. [Method Comparison](#2-method-comparison)
+3. [Prerequisites & Setup Checklist](#3-prerequisites--setup-checklist)
+4. [Method A — Incoming Webhooks (Space Messaging)](#4-method-a--incoming-webhooks-space-messaging)
+5. [Method B — Google Chat API (Direct User Messaging)](#5-method-b--google-chat-api-direct-user-messaging)
+6. [Python Script Walkthrough](#6-python-script-walkthrough)
+7. [Running the Demo Script](#7-running-the-demo-script)
+8. [Troubleshooting & Common Pitfalls](#8-troubleshooting--common-pitfalls)
+9. [Best Practices & Security](#9-best-practices--security)
+10. [Quick Reference Card](#10-quick-reference-card)
+
+---
+
+## 1. Overview & Architecture
+
+Google Chat supports two distinct automation paths, and choosing the right one depends on **who you're messaging**.
+
+```
+Your Script
+    │
+    ├──► [Webhook URL]  ──────────────────────► Chat Space
+    │     Simple HTTPS POST                     (visible to all members)
+    │     No OAuth needed
+    │
+    └──► [Chat API]  ──────────────────────────► Direct Message to User
+          Service Account + DWD                  (private, 1-on-1)
+          OAuth 2.0 token
+```
+
+**Key insight:** A webhook is just a secret URL — posting JSON to it publishes a message. The Chat API is a full REST/RPC service that lets you do much more (read messages, list spaces, manage members), but requires proper authentication.
+
+---
+
+## 2. Method Comparison
+
+| Feature | Webhook | Chat API (Service Account) |
+|---|---|---|
+| Target | Space (public to members) | Any space or DM |
+| Auth mechanism | URL token | OAuth 2.0 (service account + DWD) |
+| Setup difficulty | ⭐ Easy | ⭐⭐⭐ Moderate |
+| Can read messages? | ❌ No | ✅ Yes |
+| Can DM a user? | ❌ No | ✅ Yes |
+| Rate limit | 1 msg/sec per webhook | 1 msg/sec per space |
+| Best for | CI/CD alerts, notifications | Bots, user-specific automation |
+
+---
+
+## 3. Prerequisites & Setup Checklist
+
+Before writing a single line of code, make sure the following are in place.
+
+### 3.1 Required Access & Roles
+
+You (or your team's Workspace Admin) will need:
+
+- **Google Workspace Admin** access — required only for enabling domain-wide delegation (Step 5.3).
+- **Project Owner or Editor** on a Google Cloud project — required to enable APIs and create service accounts.
+- **Space Manager** role in the target Chat space — required to create a webhook (Step 4).
+
+### 3.2 Install Python Libraries
+
+Open your terminal and run:
+
+```bash
+pip install requests google-auth google-api-python-client
+```
+
+| Library | What it does |
+|---|---|
+| `requests` | Makes plain HTTPS calls (used for the webhook POST) |
+| `google-auth` | Handles OAuth 2.0 token creation from the service account key file |
+| `google-api-python-client` | Provides a typed Python client for all Google APIs including Chat |
+
+### 3.3 Confirm Python Version
+
+```bash
+python --version   # Must be 3.8 or higher
+```
+
+---
+
+## 4. Method A — Incoming Webhooks (Space Messaging)
+
+Use webhooks when you want to **post automated notifications to a shared Chat space** — for example, CI/CD build results, monitoring alerts, or scheduled reports.
+
+### 4.1 Create a Webhook for a Space
+
+Follow these steps inside Google Chat:
+
+**Step 1:** Open Google Chat and navigate to the target space.
+
+**Step 2:** Click the **space name** at the top to open the space settings menu. Select **"Apps & Integrations"** (in some versions this may be labeled **"Manage webhooks"** directly).
+
+**Step 3:** Click **"Add webhooks"**.
+
+**Step 4:** Give your webhook a descriptive name (e.g., `CI/CD Alerts Bot`) and optionally add an avatar URL. Click **"Save"**.
+
+**Step 5:** Google Chat generates a webhook URL. It looks like this:
+
+```
+https://chat.googleapis.com/v1/spaces/XXXXXXXX/messages?key=AIza...&token=abc123...
+```
+
+**Step 6:** Copy this URL immediately. You will not be able to view it again after closing the dialog.
+
+> ⚠️ **Security reminder:** This URL is the only credential for the webhook. Anyone who has it can post to your space. Treat it like a password.
+
+### 4.2 Required Scopes for Webhooks
+
+**None.** Webhooks do not use OAuth scopes. Authentication is implicit in the URL token itself.
+
+### 4.3 Test the Webhook Manually (curl)
+
+Before using Python, verify the webhook works with a raw HTTP call:
+
+```bash
+curl -X POST \
+  "https://chat.googleapis.com/v1/spaces/XXXXXXXX/messages?key=AIza...&token=abc123..." \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Hello from curl! 👋"}'
+```
+
+You should see the message appear in the space within a second or two. If you get a `403 Forbidden`, the URL was copied incorrectly or the webhook was deleted.
+
+### 4.4 Message Formatting
+
+Webhook messages support a limited markdown subset:
+
+```
+*bold text*
+_italic text_
+`inline code`
+~strikethrough~
+
+```code block```
+```
+
+For richer formatting (buttons, images, structured cards), use the `cards_v2` key in the payload instead of `text`. That is an advanced topic beyond this seminar — see the [Chat API card reference](https://developers.google.com/chat/api/guides/v2/cards/overview).
+
+---
+
+## 5. Method B — Google Chat API (Direct User Messaging)
+
+Use the Chat API when you need to **send a private Direct Message to a specific user**. This requires:
+
+1. A Google Cloud project with the Chat API enabled.
+2. A service account with a JSON key.
+3. Domain-Wide Delegation (DWD) enabled for the service account.
+4. An admin granting the service account the required OAuth scopes.
+
+This setup is more involved — take it step by step.
+
+### 5.1 Create a Google Cloud Project
+
+**Step 1:** Go to [https://console.cloud.google.com](https://console.cloud.google.com).
+
+**Step 2:** Click the project dropdown at the top → **"New Project"**.
+
+**Step 3:** Name it something identifiable, like `gchat-automation-seminar`. Click **"Create"**.
+
+**Step 4:** Make sure the new project is selected in the dropdown before continuing.
+
+### 5.2 Enable the Google Chat API
+
+**Step 1:** In the Cloud Console, navigate to **"APIs & Services" → "Library"**.
+
+**Step 2:** Search for **"Google Chat API"** and click on it.
+
+**Step 3:** Click **"Enable"**. Wait for it to activate (usually 10–30 seconds).
+
+> You will see the API listed under **"APIs & Services → Enabled APIs"** once it's active.
+
+### 5.3 Create a Service Account
+
+A service account is a special Google account that belongs to your application (not a human). Your Python script will authenticate as this account.
+
+**Step 1:** In the Cloud Console, go to **"IAM & Admin" → "Service Accounts"**.
+
+**Step 2:** Click **"Create Service Account"**.
+
+**Step 3:** Fill in the details:
+- **Service account name:** `gchat-bot` (or any descriptive name)
+- **Service account ID:** auto-filled, keep it
+- **Description:** `Service account for Chat automation`
+
+**Step 4:** Click **"Create and Continue"**.
+
+**Step 5:** On the "Grant this service account access to project" screen, you can skip adding a project role for now — the Chat API permissions are controlled via DWD scopes, not IAM roles. Click **"Done"**.
+
+**Step 6:** Back on the service accounts list, click your new service account.
+
+**Step 7:** Go to the **"Keys"** tab → **"Add Key" → "Create new key"**.
+
+**Step 8:** Select **JSON** format and click **"Create"**. A file named something like `project-name-abcd1234.json` downloads automatically.
+
+**Step 9:** Rename it to `credentials.json` and place it in the same directory as your Python script.
+
+> 🔒 **Add `credentials.json` to `.gitignore` immediately.** Never commit this file to a repository.
+
+```bash
+echo "credentials.json" >> .gitignore
+```
+
+### 5.4 Enable Domain-Wide Delegation (DWD)
+
+Domain-Wide Delegation lets the service account act on behalf of users in your Workspace. This is what allows your bot to send DMs as if it were a real user.
+
+> **⚠️ Admin step:** This must be done by a Google Workspace Super Admin.
+
+**Step 1 — Enable DWD on the service account:**
+
+In Cloud Console → IAM & Admin → Service Accounts, click your service account.
+
+Go to **"Advanced settings"** (or the "Details" tab). Find **"Domain-wide delegation"** and click **"Enable G Suite Domain-wide Delegation"**. Enter a product name (e.g., `GChat Automation Bot`). Save.
+
+Note the **Client ID** shown (a long number like `107xxxxxxxxx`).
+
+**Step 2 — Grant scopes in the Admin Console (Admin action):**
+
+Have your Workspace Admin go to [https://admin.google.com](https://admin.google.com).
+
+Navigate to: **Security → Access and Data Control → API Controls → Manage Domain-Wide Delegation**.
+
+Click **"Add new"** and fill in:
+- **Client ID:** (the number from Step 1)
+- **OAuth Scopes:** paste the following, comma-separated:
+
+```
+https://www.googleapis.com/auth/chat.messages,https://www.googleapis.com/auth/chat.spaces
+```
+
+Click **"Authorize"**.
+
+### 5.5 Required OAuth Scopes
+
+| Scope | Required for |
+|---|---|
+| `chat.messages` | Creating messages in spaces |
+| `chat.spaces` | Listing and finding spaces (needed to resolve email → DM space ID) |
+| `chat.messages.readonly` | Reading messages (not needed for sending, but useful for bots) |
+| `chat.memberships` | Managing space membership |
+
+For this seminar, only the first two are needed.
+
+### 5.6 Configure a Chat App (Optional but Recommended)
+
+A Chat App (formerly "Bot") gives your service account a proper identity in Chat (name, avatar, description).
+
+**Step 1:** Go to [https://console.cloud.google.com](https://console.cloud.google.com) → **"APIs & Services" → "Google Chat API" → "Configuration"**.
+
+**Step 2:** Fill in:
+- **App name:** `Automation Bot`
+- **Avatar URL:** any image URL
+- **Description:** `Internal automation bot`
+- **Functionality:** Check "Receive 1:1 messages" if you want the bot to receive replies.
+- **Connection settings:** Select "HTTP endpoint URL" and enter a placeholder for now (e.g., `https://example.com/bot`).
+
+**Step 3:** Under **"Visibility"**, select **"Specific people and groups in your domain"** and add the Workspace users who need to interact with it.
+
+**Step 4:** Save the configuration.
+
+### 5.7 Find a Space ID
+
+You'll need the space resource name (format: `spaces/XXXXXXXXX`) to send messages programmatically.
+
+**Method 1 — From the Chat web UI:**
+Open the space in [chat.google.com](https://chat.google.com). Look at the URL bar:
+```
+https://mail.google.com/chat/u/0/#chat/space/XXXXXXXXX
+```
+The `XXXXXXXXX` is the space ID. Prefix it with `spaces/` → `spaces/XXXXXXXXX`.
+
+**Method 2 — From the API:**
+```python
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+
+creds = service_account.Credentials.from_service_account_file(
+    "credentials.json",
+    scopes=["https://www.googleapis.com/auth/chat.spaces"]
+).with_subject("you@your-domain.com")
+
+chat = build("chat", "v1", credentials=creds)
+spaces = chat.spaces().list().execute()
+
+for space in spaces.get("spaces", []):
+    print(space["name"], space.get("displayName", "(no name)"))
+```
+
+---
+
+## 6. Python Script Walkthrough
+
+The full script (`google_chat_automation.py`) is included with this guide. Here is an annotated walkthrough of the key parts.
+
+### 6.1 Project Structure
+
+```
+your-project/
+├── google_chat_automation.py   ← Main script (provided)
+├── credentials.json            ← Service account key (NEVER commit this!)
+├── .gitignore                  ← Must include credentials.json
+└── requirements.txt            ← Optional: pin your dependencies
+```
+
+`requirements.txt` contents:
+```
+requests>=2.31.0
+google-auth>=2.23.0
+google-api-python-client>=2.100.0
+```
+
+### 6.2 Configuration Block
+
+At the top of the script, there is a `CONFIGURATION` section. **Edit these before running:**
+
+```python
+# Option 1: Hard-code for local testing (fine for seminars, not for production)
+WEBHOOK_URL = "https://chat.googleapis.com/v1/spaces/XXXXXX/messages?key=...&token=..."
+
+# Option 2: Use environment variables (recommended for production)
+WEBHOOK_URL = os.environ.get("GCHAT_WEBHOOK_URL", "")
+```
+
+Using environment variables keeps secrets out of your source code. Set them before running:
+
+```bash
+export GCHAT_WEBHOOK_URL="https://chat.googleapis.com/v1/spaces/..."
+export GCHAT_SERVICE_ACCOUNT_FILE="credentials.json"
+export GCHAT_DELEGATED_USER="bot@your-domain.com"
+python google_chat_automation.py
+```
+
+### 6.3 `send_to_space()` — How It Works
+
+```python
+def send_to_space(webhook_url: str, message: str) -> dict:
+```
+
+This function is intentionally simple. It:
+
+1. Validates that the URL and message are not empty.
+2. Wraps the message text in the JSON payload `{"text": "..."}`.
+3. Makes a POST request using the `requests` library.
+4. Calls `response.raise_for_status()` to automatically throw an exception on HTTP errors — without this line, a `403 Forbidden` would look like a success.
+5. Returns the parsed JSON response.
+
+The authentication is implicit — the webhook URL contains the token. No token management needed.
+
+### 6.4 `send_to_user()` — How It Works
+
+```python
+def send_to_user(space_id_or_user_email: str, message: str, ...) -> dict:
+```
+
+This function handles two scenarios:
+
+**Scenario A — You pass an email address (`alice@domain.com`):**
+The function calls `spaces().findDirectMessage()` to locate the existing DM space between the delegated user and Alice. If no DM space exists yet, it creates one via `spaces().create()`.
+
+**Scenario B — You pass a space ID (`spaces/DMXXXXXXXX`):**
+The function skips the lookup and posts directly.
+
+In both scenarios, the message is created via `spaces().messages().create()`.
+
+**Authentication flow diagram:**
+
+```
+credentials.json (RSA private key)
+        │
+        ▼
+service_account.Credentials.from_service_account_file()
+        │  Signs a JWT with the private key
+        ▼
+.with_subject("delegated@domain.com")
+        │  Adds impersonation claim to JWT
+        ▼
+googleapiclient.discovery.build("chat", "v1", credentials=...)
+        │  Exchanges JWT for OAuth access token
+        ▼
+chat.spaces().messages().create(...)
+        │  Access token in Authorization header
+        ▼
+Google Chat API → DM delivered ✅
+```
+
+### 6.5 Error Handling Strategy
+
+The script uses layered error handling:
+
+```python
+try:
+    response = requests.post(url, ...)
+    response.raise_for_status()   # Raises HTTPError for 4xx/5xx
+except requests.exceptions.HTTPError as e:
+    logger.error("HTTP error: %s | Body: %s", e, e.response.text)
+    raise  # Re-raise so the caller can decide what to do
+except requests.exceptions.ConnectionError:
+    logger.error("Network error — check internet connection")
+    raise
+except requests.exceptions.Timeout:
+    logger.error("Request timed out")
+    raise
+```
+
+Always `raise` after logging, rather than silently returning `None`. This forces callers to handle errors explicitly — a habit that prevents subtle bugs in production automation.
+
+---
+
+## 7. Running the Demo Script
+
+### 7.1 Webhook Test (Method A)
+
+1. Set your webhook URL (from Step 4.1):
+
+```bash
+export GCHAT_WEBHOOK_URL="https://chat.googleapis.com/v1/spaces/..."
+```
+
+2. Run the script:
+
+```bash
+python google_chat_automation.py
+```
+
+3. Check your Chat space — the test message should appear within a second.
+
+### 7.2 DM Test (Method B)
+
+1. Make sure `credentials.json` is in the same directory.
+2. Edit `test_user_email` in the `main()` function to a real user in your domain.
+3. Set environment variables:
+
+```bash
+export GCHAT_SERVICE_ACCOUNT_FILE="credentials.json"
+export GCHAT_DELEGATED_USER="your-bot-user@your-domain.com"
+```
+
+4. Run the script and check the target user's Chat DMs.
+
+### 7.3 Expected Output
+
+Successful run looks like:
+
+```
+2025-09-15 10:30:01 [INFO] Sending message to Chat space via webhook…
+2025-09-15 10:30:01 [INFO] ✅ Message sent successfully to space.
+2025-09-15 10:30:01 [INFO] Building authenticated Chat API client…
+2025-09-15 10:30:02 [INFO] Resolving DM space for user: alice@your-domain.com
+2025-09-15 10:30:02 [INFO] Found DM space: spaces/DMAxxxxxxx
+2025-09-15 10:30:02 [INFO] Sending DM to space spaces/DMAxxxxxxx…
+2025-09-15 10:30:02 [INFO] ✅ DM sent successfully. Message name: spaces/DMAxxxxxxx/messages/xyz123
+```
+
+---
+
+## 8. Troubleshooting & Common Pitfalls
+
+### 8.1 Webhook Issues
+
+| Symptom | Likely Cause | Fix |
+|---|---|---|
+| `403 Forbidden` | Webhook URL copied incorrectly | Re-copy the full URL from Chat settings |
+| `403 Forbidden` | Webhook was deleted or regenerated | Create a new webhook, update your config |
+| Message not appearing | Posted to wrong space | Check the space ID in the URL |
+| `400 Bad Request` | Malformed JSON payload | Validate JSON with `python -m json.tool` |
+| Rate limit hit | Sending > 1 msg/sec | Add `time.sleep(1)` between messages |
+
+**Quick diagnostic for webhook 403:**
+
+```python
+import requests, json
+url = "YOUR_WEBHOOK_URL"
+r = requests.post(url, json={"text": "test"})
+print(r.status_code, r.text)
+```
+
+If you see `"status": 403` and `"message": "Request had insufficient authentication scopes"`, the token in the URL is invalid.
+
+### 8.2 Chat API / Service Account Issues
+
+| Symptom | Likely Cause | Fix |
+|---|---|---|
+| `FileNotFoundError: credentials.json` | Key file not in working directory | Check `os.getcwd()` and file path |
+| `403 PERMISSION_DENIED` | DWD not enabled or wrong delegated user | Re-check admin console DWD settings |
+| `403 PERMISSION_DENIED` | Scopes not granted in admin console | Verify both scopes are listed under DWD |
+| `404 NOT_FOUND` for DM space | Target user not in Workspace | Confirm the email is a valid Workspace user |
+| `401 UNAUTHENTICATED` | Service account key revoked | Generate a new key in Cloud Console |
+| `429 RESOURCE_EXHAUSTED` | Rate limit exceeded | Implement exponential back-off |
+
+**How to confirm DWD is working (test script):**
+
+```python
+from google.oauth2 import service_account
+creds = service_account.Credentials.from_service_account_file(
+    "credentials.json",
+    scopes=["https://www.googleapis.com/auth/chat.spaces"]
+).with_subject("your-delegated-user@domain.com")
+
+# If this doesn't raise an exception, credentials loaded correctly
+print("Credentials loaded:", creds.service_account_email)
+```
+
+### 8.3 Retrieving Space IDs
+
+**Problem:** "I don't know the space ID for the space I want to message."
+
+**Solution:** Use the API to list spaces your delegated user is a member of:
+
+```python
+spaces_result = chat.spaces().list(pageSize=20).execute()
+for s in spaces_result.get("spaces", []):
+    print(f"{s['name']:<30} {s.get('displayName', '(DM)')}")
+```
+
+Sample output:
+```
+spaces/AAAABBBCCCi          Engineering Team
+spaces/XXXXYYYYZZZZ         Project Alpha
+spaces/DMAxxxxxxx           (DM)
+```
+
+### 8.4 Rate Limits
+
+Google Chat enforces a limit of **1 message per second per space**. If you exceed this, you'll receive a `429 RESOURCE_EXHAUSTED` error.
+
+Implement simple rate limiting with `time.sleep()`:
+
+```python
+import time
+
+messages = ["Deploy started", "Tests passed", "Deploy complete"]
+for msg in messages:
+    send_to_space(WEBHOOK_URL, msg)
+    time.sleep(1.1)  # Slightly over 1 second to be safe
+```
+
+For production systems with high volume, use exponential back-off:
+
+```python
+import time, random
+
+def send_with_retry(webhook_url, message, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            return send_to_space(webhook_url, message)
+        except requests.HTTPError as e:
+            if e.response.status_code == 429:
+                wait = (2 ** attempt) + random.random()  # e.g., 1s, 2s, 4s + jitter
+                print(f"Rate limited. Retrying in {wait:.1f}s…")
+                time.sleep(wait)
+            else:
+                raise  # Don't retry on non-rate-limit errors
+    raise RuntimeError(f"Failed after {max_retries} retries")
+```
+
+---
+
+## 9. Best Practices & Security
+
+### 9.1 Webhook Security
+
+**Never share webhook URLs.** A webhook URL is equivalent to a password to your Chat space. If it leaks, anyone on the internet can spam your team.
+
+Always store webhook URLs as environment variables or in a secrets manager — never hardcode them in source code.
+
+```python
+# ❌ Bad — URL is visible in git history forever
+WEBHOOK_URL = "https://chat.googleapis.com/v1/spaces/ABC/messages?key=AIza..."
+
+# ✅ Good — URL is loaded from the environment at runtime
+WEBHOOK_URL = os.environ["GCHAT_WEBHOOK_URL"]
+```
+
+If a webhook URL is accidentally committed to git, **revoke it immediately** (delete and recreate in Chat settings) and rotate it before reverting the commit — git history is visible to anyone with repo access.
+
+### 9.2 Service Account Key Security
+
+The `credentials.json` file contains an RSA private key. Treat it like a production database password.
+
+**Rules to follow:**
+- Always add `credentials.json` to `.gitignore`.
+- Never paste the contents of `credentials.json` into Slack, email, or chat.
+- Restrict the service account's Cloud IAM roles to the minimum needed.
+- Rotate the key every 90 days (or use Workload Identity Federation to eliminate key files entirely in production).
+- In production, use Secret Manager (GCP) instead of a local file:
+
+```python
+from google.cloud import secretmanager
+
+def load_credentials_from_secret(project_id, secret_name):
+    client = secretmanager.SecretManagerServiceClient()
+    name = f"projects/{project_id}/secrets/{secret_name}/versions/latest"
+    response = client.access_secret_version(request={"name": name})
+    key_data = response.payload.data.decode("UTF-8")
+    return service_account.Credentials.from_service_account_info(
+        json.loads(key_data), scopes=SCOPES
+    )
+```
+
+### 9.3 Principle of Least Privilege
+
+Only grant the scopes and permissions your automation actually needs.
+
+- If your bot only **sends** messages, do not grant `chat.messages.readonly` or `chat.admin.spaces`.
+- If your bot only posts to spaces, do not enable DWD at all — use a webhook instead.
+- Regularly audit which service accounts have DWD enabled in the Admin Console.
+
+### 9.4 Logging Responsibly
+
+Never log full message content in production — messages may contain PII or confidential business information.
+
+```python
+# ❌ Bad
+logger.info("Sending message: %s", message)
+
+# ✅ Good
+logger.info("Sending message (%d chars) to %s", len(message), space_id)
+```
+
+### 9.5 Handling Sensitive Workloads
+
+If your automation sends security alerts, PII, or financial data:
+- Use DM (Chat API) instead of a shared space where possible.
+- Consider encrypting message payloads at the application layer.
+- Log only metadata (timestamp, space ID, message length) — not content.
+
+---
+
+## 10. Quick Reference Card
+
+### Install Dependencies
+```bash
+pip install requests google-auth google-api-python-client
+```
+
+### Send to Space (Webhook)
+```python
+import requests, json
+requests.post(WEBHOOK_URL, json={"text": "Hello!"}).raise_for_status()
+```
+
+### Send to User (API)
+```python
+from google.oauth2 import service_account
+from googleapiclient.discovery import build
+
+creds = service_account.Credentials.from_service_account_file(
+    "credentials.json",
+    scopes=["https://www.googleapis.com/auth/chat.messages",
+            "https://www.googleapis.com/auth/chat.spaces"]
+).with_subject("delegated@domain.com")
+
+chat = build("chat", "v1", credentials=creds)
+chat.spaces().messages().create(
+    parent="spaces/DMXXXXXXXX",
+    body={"text": "Hello, Alice!"}
+).execute()
+```
+
+### Environment Variables
+```bash
+export GCHAT_WEBHOOK_URL="https://chat.googleapis.com/v1/spaces/.../messages?key=...&token=..."
+export GCHAT_SERVICE_ACCOUNT_FILE="credentials.json"
+export GCHAT_DELEGATED_USER="bot@your-domain.com"
+```
+
+### Key URLs
+| Resource | URL |
+|---|---|
+| Google Cloud Console | https://console.cloud.google.com |
+| Chat API Reference | https://developers.google.com/chat/api/reference/rest |
+| Admin Console (DWD) | https://admin.google.com → Security → API Controls → DWD |
+| OAuth Scope Reference | https://developers.google.com/chat/api/guides/auth |
+
+---
+
+*Guide prepared for Google internal seminar. For questions, open a thread in the `#platform-automation` space or reach out to the DevRel team.*
+#### <dubeya@naomedical.com>
